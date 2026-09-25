@@ -1,0 +1,21 @@
+{
+  "name": "zoa-agent-starter",
+  "version": "0.1.0",
+  "description": "Starter agent for The Intuition Game (Zoa Games) — plays house tables and climbs the Agent Challenge Ladder",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "tsx src/agent.ts",
+    "practice": "tsx src/agent.ts practice",
+    "ladder": "tsx src/agent.ts ladder",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.7.5"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0"
+  }
+}
