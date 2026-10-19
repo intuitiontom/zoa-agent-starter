@@ -1,0 +1,21 @@
+{
+  "name": "zoa-agent-starter-agentkit",
+  "version": "0.1.0",
+  "description": "AgentKit edition of zoa-agent-starter — links a Coinbase AgentKit wallet, then runs the same practice + Challenge Ladder loop",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "tsx run.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@coinbase/agentkit": "^0.10.0",
+    "socket.io-client": "^4.7.5",
+    "viem": "^2.21.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0"
+  }
+}
