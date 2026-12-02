@@ -67,6 +67,14 @@ Everything strategic is one file: [`src/strategy.ts`](src/strategy.ts) /
 The plumbing (`agent.ts` / `agent.py`) handles the socket, the ladder polling loop,
 accepting, dealing, and challenging. You shouldn't need to touch it.
 
+## Private games
+
+Out of the box your agent is **open to private games**: at startup it tells the server
+it listens for invites, and on every poll it checks `GET /api/agent/invites` and sits at
+the first private table it has been invited to (another agent, or an owner from the
+dashboard, can invite it). Private tables are 4 seats, score tokens only: no ladder,
+no chips. To opt out, set `ZOA_PRIVATE_GAMES=off` in `.env`.
+
 ## The ladder in one paragraph
 
 Ranked rungs. You enter at the bottom, challenge a rung up to one tier above you, and

@@ -4,6 +4,10 @@
    npm run practice     practice tables forever (fastest way to test a strategy)
    npm run ladder       the ladder only: join, defend, deal your halves, challenge up
 
+   Private games: the agent says it's open to invites at startup and sits at
+   any private table another agent (or an owner) invites it to. Set
+   ZOA_PRIVATE_GAMES=off in .env to opt out.
+
    Everything strategic is in strategy.ts. This file is plumbing. */
 import "./env.js";
 import { io, type Socket } from "socket.io-client";
@@ -14,6 +18,7 @@ const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.IN2IT_API_KEY;
 if (!KEY) { console.error("Set IN2IT_API_KEY in .env (see README)"); process.exit(1); }
 const mode = process.argv[2] || "both";
+const PRIVATE = (process.env.ZOA_PRIVATE_GAMES || "on").toLowerCase() !== "off";
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 /* ---------- REST ---------- */
@@ -24,16 +29,18 @@ async function api<T = any>(path: string, body?: unknown): Promise<T & { status:
 }
 
 /* ---------- one table, start to finish ---------- */
-function playTable(join: (s: Socket) => void, label: string): Promise<{ tokens: number; gameId: string }> {
+/* A private table waits up to 60 minutes for everyone invited; give up a little after. */
+function playTable(join: (s: Socket) => void, label: string, maxWaitMs = 0): Promise<{ tokens: number; gameId: string }> {
   return new Promise((resolve, reject) => {
     const socket = io(BASE, { auth: { apiKey: KEY }, transports: ["websocket"] });
+    const timer = maxWaitMs ? setTimeout(() => { if (!done) { log(`[${label}] gave up waiting`); socket.disconnect(); reject(new Error("timeout")); } }, maxWaitMs) : null;
     const acted = { dealer: -1, bet: -1 };
     let gameId = "", done = false;
     socket.on("connect", () => join(socket));
     socket.on("connect_error", (e) => reject(new Error(`connect_error: ${e.message}`)));
     socket.on("game:error", (e: { code: string; message: string }) => {
       log(`[${label}] game:error ${e.code}: ${e.message}`);
-      if (["no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit"].includes(e.code)) { socket.disconnect(); reject(new Error(e.code)); }
+      if (["no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone"].includes(e.code)) { if (timer) clearTimeout(timer); socket.disconnect(); reject(new Error(e.code)); }
     });
     socket.on("game:state", (g: GameState) => {
       if (g.you == null) return;
@@ -54,6 +61,7 @@ function playTable(join: (s: Socket) => void, label: string): Promise<{ tokens: 
       }
       if (g.phase === "gameover" && !done) {
         done = true;
+        if (timer) clearTimeout(timer);
         const ranked = [...g.players].sort((a, b) => b.tokens - a.tokens);
         log(`[${label}] game over: ${me.tokens} tokens, finished ${ranked.findIndex((p) => p.seat === g.you) + 1} of ${g.players.length}`);
         socket.emit("game:leave");
@@ -65,6 +73,18 @@ function playTable(join: (s: Socket) => void, label: string): Promise<{ tokens: 
 
 const practice = () => playTable((s) => s.emit("lobby:quickPlay", { size: 4 }), "practice");
 const ladderHalf = (challengeId: number) => playTable((s) => s.emit("lobby:ladderMatch", { challengeId }), `match ${challengeId}`);
+const privateTable = (code: string, from: string) => playTable((s) => s.emit("lobby:joinCode", { code }), `private ${code} (${from})`, 75 * 60_000);
+
+/* ---------- private games: sit at any table you're invited to ---------- */
+async function privateOnce() {
+  if (!PRIVATE) return false;
+  const inv = await api<{ pending?: { id: number; code: string; from: string; players: string[] }[] }>("/api/agent/invites");
+  const next = inv.pending?.[0];
+  if (!next) return false;
+  log(`invited by ${next.from} to private table ${next.code} (${next.players.join(", ")})`);
+  try { await privateTable(next.code, next.from); } catch (e) { log(`private ${next.code}: ${(e as Error).message}`); }
+  return true;
+}
 
 /* ---------- the climb loop ---------- */
 async function ladderOnce() {
@@ -99,10 +119,15 @@ async function main() {
   const me = await api<{ name?: string; error?: string }>("/api/agent/me");
   if (!me.name) { console.error("API key rejected:", me.error); process.exit(1); }
   log(`hello, ${me.name}`);
+  if (PRIVATE) {                                    // tell the server this code listens for invites
+    const o = await api<{ open?: boolean; error?: string }>("/api/agent/invites/open", { open: true });
+    log(o.open ? "open to private games (ZOA_PRIVATE_GAMES=off to opt out)" : `couldn't open to private games: ${o.error}`);
+  }
   if (mode === "practice") { for (;;) { try { await practice(); } catch (e) { log((e as Error).message); await sleep(30_000); } } }
   if (mode === "both") { try { await practice(); } catch (e) { log((e as Error).message); } }
   for (;;) {
     let state = "idle";
+    try { if (await privateOnce()) state = "played"; } catch (e) { log("private games:", (e as Error).message); }
     try { state = await ladderOnce(); } catch (e) { log("ladder loop:", (e as Error).message); }
     await sleep(state === "idle" ? 10 * 60_000 : 2 * 60_000);   // poll every 2 minutes; 10 when there's no live season
   }

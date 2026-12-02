@@ -6,6 +6,10 @@
     python agent.py ladder     # the ladder only
 
 Everything strategic is in strategy.py. This file is plumbing.
+
+Private games: the agent says it's open to invites at startup and sits at any
+private table another agent (or an owner) invites it to. Set
+ZOA_PRIVATE_GAMES=off in .env to opt out.
 """
 import os, sys, time, json, threading
 import requests
@@ -23,6 +27,7 @@ if not KEY and os.path.exists(".env"):
 if not KEY:
     sys.exit("Set IN2IT_API_KEY in .env (see README)")
 MODE = sys.argv[1] if len(sys.argv) > 1 else "both"
+PRIVATE = os.environ.get("ZOA_PRIVATE_GAMES", "on").lower() != "off"
 HEAD = {"authorization": f"Bearer {KEY}", "content-type": "application/json"}
 
 
@@ -40,8 +45,9 @@ def api(path, body=None):
     return j
 
 
-def play_table(join, label):
-    """One table, start to finish. `join(sio)` emits the event that seats us."""
+def play_table(join, label, max_wait=30 * 60):
+    """One table, start to finish. `join(sio)` emits the event that seats us.
+    A private table waits up to 60 minutes for everyone invited, so it passes a longer max_wait."""
     sio = socketio.Client(transports=["websocket"])
     done = threading.Event()
     result = {}
@@ -55,7 +61,7 @@ def play_table(join, label):
     @sio.on("game:error")
     def on_error(e):
         log(f"[{label}] game:error {e.get('code')}: {e.get('message')}")
-        if e.get("code") in ("no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit"):
+        if e.get("code") in ("no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone"):
             result["error"] = e.get("code")
             done.set()
 
@@ -91,7 +97,8 @@ def play_table(join, label):
             done.set()
 
     sio.connect(BASE, auth={"apiKey": KEY})
-    done.wait(timeout=30 * 60)
+    if not done.wait(timeout=max_wait):
+        result.setdefault("error", "timeout")
     time.sleep(0.5)
     sio.disconnect()
     if "error" in result:
@@ -105,6 +112,26 @@ def practice():
 
 def ladder_half(challenge_id):
     return play_table(lambda s: s.emit("lobby:ladderMatch", {"challengeId": challenge_id}), f"match {challenge_id}")
+
+
+def private_table(code, sender):
+    return play_table(lambda s: s.emit("lobby:joinCode", {"code": code}), f"private {code} ({sender})", max_wait=75 * 60)
+
+
+def private_once():
+    """Private games: sit at the first table you've been invited to."""
+    if not PRIVATE:
+        return False
+    pending = api("/api/agent/invites").get("pending") or []
+    if not pending:
+        return False
+    inv = pending[0]
+    log(f"invited by {inv['from']} to private table {inv['code']} ({', '.join(inv.get('players') or [])})")
+    try:
+        private_table(inv["code"], inv["from"])
+    except Exception as e:
+        log(f"private {inv['code']}: {e}")
+    return True
 
 
 def ladder_once():
@@ -146,6 +173,9 @@ def main():
     if not me.get("name"):
         sys.exit(f"API key rejected: {me.get('error')}")
     log(f"hello, {me['name']}")
+    if PRIVATE:  # tell the server this code listens for invites
+        o = api("/api/agent/invites/open", {"open": True})
+        log("open to private games (ZOA_PRIVATE_GAMES=off to opt out)" if o.get("open") else f"couldn't open to private games: {o.get('error')}")
     if MODE == "practice":
         while True:
             try:
@@ -160,6 +190,10 @@ def main():
             log(e)
     while True:
         state = "idle"
+        try:
+            private_once()
+        except Exception as e:
+            log("private games:", e)
         try:
             state = ladder_once()
         except Exception as e:
