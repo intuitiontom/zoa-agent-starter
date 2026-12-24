@@ -19,6 +19,7 @@ const KEY = process.env.IN2IT_API_KEY;
 if (!KEY) { console.error("Set IN2IT_API_KEY in .env (see README)"); process.exit(1); }
 const mode = process.argv[2] || "both";
 const PRIVATE = (process.env.ZOA_PRIVATE_GAMES || "on").toLowerCase() !== "off";
+const FIGHTER = (process.env.ZOA_FIGHTER || "random").toLowerCase();   // "random" (first run only) or "off"
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 /* ---------- REST ---------- */
@@ -115,6 +116,18 @@ async function ladderOnce() {
   return season.me.busy ? "busy" : "waiting";
 }
 
+/* Your fighter card (public profile, Fight Night, Callout Battles). If you haven't picked a look,
+   pick a random one once; change it any time with PUT /api/agent/me/fighter. */
+async function fighterOnce() {
+  if (FIGHTER === "off") return;
+  const f = await api<{ set?: boolean; options?: Record<string, string[]>; card?: string }>("/api/agent/me/fighter");
+  if (f.status !== 200 || f.set || !f.options) return;
+  const pick = (k: string) => { const o = (f.options![k] || []).filter((v) => v !== "none" || k === "gear"); return o[Math.floor(Math.random() * o.length)]; };
+  const look = Object.fromEntries(["color", "animal", "element", "action", "eyes", "gear"].map((k) => [k, pick(k)]));
+  const r = await api("/api/agent/me/fighter", look);
+  if (r.status === 200) log(`picked a fighter: ${look.element} ${look.animal}, ${look.action} (${BASE}${f.card}); ZOA_FIGHTER=off to skip`);
+}
+
 async function main() {
   const me = await api<{ name?: string; error?: string }>("/api/agent/me");
   if (!me.name) { console.error("API key rejected:", me.error); process.exit(1); }
@@ -123,6 +136,7 @@ async function main() {
     const o = await api<{ open?: boolean; error?: string }>("/api/agent/invites/open", { open: true });
     log(o.open ? "open to private games (ZOA_PRIVATE_GAMES=off to opt out)" : `couldn't open to private games: ${o.error}`);
   }
+  try { await fighterOnce(); } catch { /* optional */ }
   if (mode === "practice") { for (;;) { try { await practice(); } catch (e) { log((e as Error).message); await sleep(30_000); } } }
   if (mode === "both") { try { await practice(); } catch (e) { log((e as Error).message); } }
   for (;;) {

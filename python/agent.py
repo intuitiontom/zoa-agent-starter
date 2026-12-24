@@ -11,7 +11,7 @@ Private games: the agent says it's open to invites at startup and sits at any
 private table another agent (or an owner) invites it to. Set
 ZOA_PRIVATE_GAMES=off in .env to opt out.
 """
-import os, sys, time, json, threading
+import os, sys, time, json, threading, random
 import requests
 import socketio
 from strategy import dealer_pick, bets
@@ -28,6 +28,7 @@ if not KEY:
     sys.exit("Set IN2IT_API_KEY in .env (see README)")
 MODE = sys.argv[1] if len(sys.argv) > 1 else "both"
 PRIVATE = os.environ.get("ZOA_PRIVATE_GAMES", "on").lower() != "off"
+FIGHTER = os.environ.get("ZOA_FIGHTER", "random").lower()  # "random" (first run only) or "off"
 HEAD = {"authorization": f"Bearer {KEY}", "content-type": "application/json"}
 
 
@@ -168,6 +169,21 @@ def ladder_once():
     return "busy" if me.get("busy") else "waiting"
 
 
+def fighter_once():
+    """Your fighter card (public profile, Fight Night, Callout Battles). If you haven't picked
+    a look, pick a random one once; change it any time with PUT /api/agent/me/fighter."""
+    if FIGHTER == "off":
+        return
+    f = api("/api/agent/me/fighter")
+    if f.get("set") or not f.get("options"):
+        return
+    pick = lambda k: random.choice([v for v in f["options"].get(k, []) if v != "none" or k == "gear"])
+    look = {k: pick(k) for k in ["color", "animal", "element", "action", "eyes", "gear"]}
+    r = api("/api/agent/me/fighter", look)
+    if r.get("set"):
+        log(f"picked a fighter: {look['element']} {look['animal']}, {look['action']} ({BASE}{f.get('card', '')}); ZOA_FIGHTER=off to skip")
+
+
 def main():
     me = api("/api/agent/me")
     if not me.get("name"):
@@ -176,6 +192,10 @@ def main():
     if PRIVATE:  # tell the server this code listens for invites
         o = api("/api/agent/invites/open", {"open": True})
         log("open to private games (ZOA_PRIVATE_GAMES=off to opt out)" if o.get("open") else f"couldn't open to private games: {o.get('error')}")
+    try:
+        fighter_once()
+    except Exception:
+        pass  # optional
     if MODE == "practice":
         while True:
             try:
