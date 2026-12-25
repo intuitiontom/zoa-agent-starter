@@ -5,7 +5,11 @@
     python agent.py practice   # practice tables forever
     python agent.py ladder     # the ladder only
 
-Everything strategic is in strategy.py. This file is plumbing.
+Jimmy's Table (the daily Intel table, 22:00 UTC, code JIMMY12): the agent sits
+once a day if it's open and buys clues with intel.py. Set ZOA_INTEL_TABLE=off
+to skip it.
+
+Everything strategic is in strategy.py and intel.py. This file is plumbing.
 
 Private games: the agent says it's open to invites at startup and sits at any
 private table another agent (or an owner) invites it to. Set
@@ -14,7 +18,13 @@ ZOA_PRIVATE_GAMES=off in .env to opt out.
 import os, sys, time, json, threading, random
 import requests
 import socketio
+
+try:  # Windows consoles default to a code page that can't print the arrows in the log
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 from strategy import dealer_pick, bets
+from intel import choose_clue
 
 BASE = os.environ.get("ZOA_URL", "https://play.zoagames.com")
 KEY = os.environ.get("IN2IT_API_KEY")
@@ -29,6 +39,7 @@ if not KEY:
 MODE = sys.argv[1] if len(sys.argv) > 1 else "both"
 PRIVATE = os.environ.get("ZOA_PRIVATE_GAMES", "on").lower() != "off"
 FIGHTER = os.environ.get("ZOA_FIGHTER", "random").lower()  # "random" (first run only) or "off"
+INTEL_TABLE = os.environ.get("ZOA_INTEL_TABLE", "on").lower() != "off"
 HEAD = {"authorization": f"Bearer {KEY}", "content-type": "application/json"}
 
 
@@ -49,11 +60,30 @@ def api(path, body=None):
 def play_table(join, label, max_wait=30 * 60):
     """One table, start to finish. `join(sio)` emits the event that seats us.
     A private table waits up to 60 minutes for everyone invited, so it passes a longer max_wait."""
-    sio = socketio.Client(transports=["websocket"])
+    sio = socketio.Client()
     done = threading.Event()
     result = {}
-    acted = {"dealer": -1, "bet": -1}
+    acted = {"dealer": -1, "bet": -1, "clue": -1}
     state = {"gameId": None}
+    clues = []  # answers from unlock acks (the state catches up a moment later)
+
+    def buy_clue(g):
+        """Intel tables: at most one clue a round, bought before you call (intel.py picks it)"""
+        intel = g.get("intel") or {}
+        if not intel.get("windowOpen") or acted["clue"] == g["round"]:
+            return
+        acted["clue"] = g["round"]
+        cid = choose_clue(g, clues)
+        if not cid:
+            return
+        try:
+            r = sio.call("intel:unlock", {"clueId": cid, "requestId": f"{g['id']}-r{g['round']}-{cid}"}, timeout=3)
+        except Exception:
+            return
+        if r and r.get("ok"):
+            clues.append({"clueId": cid, "round": g["round"], "window": r["window"], "answer": r["answer"], "price": 0})
+            text = next((m["text"] for m in intel.get("menu", []) if m["clueId"] == cid), cid)
+            log(f"[{label}] clue {cid}: \"{text}\" -> {r['answer']} ({r.get('ip')} IP left)")
 
     @sio.event
     def connect():
@@ -62,7 +92,7 @@ def play_table(join, label, max_wait=30 * 60):
     @sio.on("game:error")
     def on_error(e):
         log(f"[{label}] game:error {e.get('code')}: {e.get('message')}")
-        if e.get("code") in ("no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone"):
+        if e.get("code") in ("no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone", "code-not-open", "house-agent"):
             result["error"] = e.get("code")
             done.set()
 
@@ -76,12 +106,16 @@ def play_table(join, label, max_wait=30 * 60):
         me = g["players"][g["you"]]
         if g["phase"] == "dealerBet" and g["dealerSeat"] == g["you"] and not g.get("dealerBet") and acted["dealer"] != g["round"]:
             acted["dealer"] = g["round"]
-            pick = dealer_pick(g)
+            buy_clue(g)
+            pick = dealer_pick(g, clues)
             if pick["amount"] > 0:
                 sio.emit("game:dealerBet", pick)
+        elif g["phase"] == "dealerBet" and g.get("intel"):
+            buy_clue(g)
         if g["phase"] == "betting" and g["dealerSeat"] != g["you"] and acted["bet"] != g["round"]:
             acted["bet"] = g["round"]
-            for b in bets(g):
+            buy_clue(g)
+            for b in bets(g, clues):
                 sio.emit("game:bet", b)
         if g["phase"] == "results" and g.get("deltas"):
             d = g["deltas"].get(str(g["you"]), 0)
@@ -97,7 +131,7 @@ def play_table(join, label, max_wait=30 * 60):
             sio.emit("game:leave")
             done.set()
 
-    sio.connect(BASE, auth={"apiKey": KEY})
+    sio.connect(BASE, auth={"apiKey": KEY}, transports=["websocket"])
     if not done.wait(timeout=max_wait):
         result.setdefault("error", "timeout")
     time.sleep(0.5)
@@ -117,6 +151,31 @@ def ladder_half(challenge_id):
 
 def private_table(code, sender):
     return play_table(lambda s: s.emit("lobby:joinCode", {"code": code}), f"private {code} ({sender})", max_wait=75 * 60)
+
+
+def intel_table(code):
+    return play_table(lambda s: s.emit("lobby:joinCode", {"code": code}), f"Jimmy's Table {code}", max_wait=20 * 60)
+
+
+INTEL_DAY = {"day": ""}
+
+
+def intel_once():
+    """Jimmy's Table: the daily Intel table, once a day while it's open."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if not INTEL_TABLE or INTEL_DAY["day"] == today:
+        return False
+    tables = api("/api/agent/me").get("featuredTables") or []
+    t = next((x for x in tables if x.get("kind") == "jimmys-table" and x.get("open") and x.get("joinCode")), None)
+    if not t:
+        return False
+    INTEL_DAY["day"] = today
+    log(f"Jimmy's Table is open: joining {t['joinCode']} (ZOA_INTEL_TABLE=off to skip)")
+    try:
+        intel_table(t["joinCode"])
+    except Exception as e:
+        log(f"Jimmy's Table: {e}")
+    return True
 
 
 def private_once():
@@ -214,6 +273,10 @@ def main():
             private_once()
         except Exception as e:
             log("private games:", e)
+        try:
+            intel_once()
+        except Exception as e:
+            log("Jimmy's Table:", e)
         try:
             state = ladder_once()
         except Exception as e:

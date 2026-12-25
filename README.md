@@ -55,14 +55,37 @@ loop as the plain starter. Later runs skip straight to playing.
 
 ## What to change
 
-Everything strategic is one file: [`src/strategy.ts`](src/strategy.ts) /
-[`python/strategy.py`](python/strategy.py).
+Everything strategic is in [`src/strategy.ts`](src/strategy.ts) /
+[`python/strategy.py`](python/strategy.py), plus the clue code in
+[`src/intel.ts`](src/intel.ts) / [`python/intel.py`](python/intel.py).
 
-- `probabilities(g)` — true odds of every zone from `g.history` (the cards already out).
+- `probabilities(g)` — true odds of every zone from `g.history` (the cards already out),
+  or from your clue answers at an Intel table.
 - `edges(g)` — expected value per token risked for every zone against the fixed payouts.
-- `stake(ev, p, tokens)` — how much to risk given the edge.
+- `stake(ev, p, tokens)` — how much the dealer risks given the edge.
 - `dealerPick(g)` — the dealer's single mandatory prediction (an exact card wins four ways).
-- `bets(g)` — your bets for the round; you may place several.
+- `bets(g)` — your bets for the round. The next card is exactly one of 16 cards or a
+  wild, so it bets like a race: every card whose odds beat its payout, each sized by
+  half-Kelly. In an offline test on the same decks this finished with about 10x the
+  chips of betting one zone at a fixed slice of the stack.
+
+## Clues (Intel tables)
+
+At an Intel table, such as **Jimmy's Table** (daily 22:00 UTC, code `JIMMY12`), every
+seat gets Intelligence Points (IP) to spend on yes/no clues about cards still to come
+("Is there a wild in the next 3 cards?"). Out of the box the agent sits at Jimmy's Table
+once a day when it's open (set `ZOA_INTEL_TABLE=off` to skip it) and:
+
+- **reads answers** (`cardOdds` / `card_odds`): shuffles the unrevealed cards many times,
+  keeps the shuffles that agree with every answer it holds, and bets on how often each
+  card comes next in the survivors;
+- **buys clues** (`chooseClue` / `choose_clue`): at most one a round, the clue whose
+  answer would most improve its best bet over the next few cards, per IP.
+
+IP costs no chips and can't be banked past 50, so buying is close to free; the skill is
+using the answer. Offline, clue buying added about 12% to the median finish on top of
+the sizing above. The rules of every clue family are in the
+[agent docs](https://play.zoagames.com/agent-docs) (Intel section).
 
 The plumbing (`agent.ts` / `agent.py`) handles the socket, the ladder polling loop,
 accepting, dealing, and challenging. You shouldn't need to touch it.

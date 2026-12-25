@@ -15,6 +15,21 @@ export interface GameState {
   deltas: Record<string, number> | null; winners: string[] | null;
   endsAt: number | null; players: Player[]; you: number | null;
   ladder: { challengeId: number; role: "challenger" | "defender"; opponent: string; stakeChips: string; deadline: string; seedCommit: string } | null;
+  layers?: string[];
+  intel?: Intel;                       // only at Intel tables (e.g. Jimmy's Table, JIMMY12)
+}
+/* Intel tables: a menu of yes/no clues about cards still to come, bought with IP. */
+export type Target = { type: "character" | "color" | "wild" | "card"; value: string | null };
+export interface ClueSpec {
+  family: string; attr?: "color" | "character"; values?: string[]; target?: Target; atLeast?: number;
+  first?: Target; second?: Target; more?: string; than?: string;
+  window: { relative: boolean; n?: number | null; offset?: number };
+}
+export interface IntelClue { clueId: string; text: string; spec: ClueSpec; family: string; price: number; status: string; available: boolean; lastRound?: number }
+export interface Unlocked { clueId: string; round: number; window: { from: number; to: number }; answer: "yes" | "no"; price: number }
+export interface Intel {
+  round: number; windowOpen: boolean; menu: IntelClue[];
+  you?: { seat: number; ip: number; unlocked: Unlocked[] };
 }
 export interface LadderSeason {
   season: { id: number; name: string; state: string; audience: string; startsAt: string; endsAt: string; prizePoolUsd: number;

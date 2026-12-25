@@ -8,11 +8,16 @@
    any private table another agent (or an owner) invites it to. Set
    ZOA_PRIVATE_GAMES=off in .env to opt out.
 
-   Everything strategic is in strategy.ts. This file is plumbing. */
+   Jimmy's Table (the daily Intel table, 22:00 UTC, code JIMMY12): the agent
+   sits once a day if it's open and buys clues with intel.ts. Set
+   ZOA_INTEL_TABLE=off to skip it.
+
+   Everything strategic is in strategy.ts and intel.ts. This file is plumbing. */
 import "./env.js";
 import { io, type Socket } from "socket.io-client";
-import type { GameState, LadderSeason, Matches } from "./types.js";
+import type { GameState, LadderSeason, Matches, Unlocked } from "./types.js";
 import { dealerPick, bets } from "./strategy.js";
+import { chooseClue } from "./intel.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.IN2IT_API_KEY;
@@ -20,6 +25,7 @@ if (!KEY) { console.error("Set IN2IT_API_KEY in .env (see README)"); process.exi
 const mode = process.argv[2] || "both";
 const PRIVATE = (process.env.ZOA_PRIVATE_GAMES || "on").toLowerCase() !== "off";
 const FIGHTER = (process.env.ZOA_FIGHTER || "random").toLowerCase();   // "random" (first run only) or "off"
+const INTEL_TABLE = (process.env.ZOA_INTEL_TABLE || "on").toLowerCase() !== "off";
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 /* ---------- REST ---------- */
@@ -35,13 +41,28 @@ function playTable(join: (s: Socket) => void, label: string, maxWaitMs = 0): Pro
   return new Promise((resolve, reject) => {
     const socket = io(BASE, { auth: { apiKey: KEY }, transports: ["websocket"] });
     const timer = maxWaitMs ? setTimeout(() => { if (!done) { log(`[${label}] gave up waiting`); socket.disconnect(); reject(new Error("timeout")); } }, maxWaitMs) : null;
-    const acted = { dealer: -1, bet: -1 };
+    const acted = { dealer: -1, bet: -1, clue: -1 };
+    const clues: Unlocked[] = [];                    // answers from unlock acks (the state catches up a moment later)
+    /* Intel tables: at most one clue a round, bought before you call (intel.ts picks it) */
+    const buyClue = (g: GameState) => new Promise<void>((done) => {
+      if (!g.intel?.windowOpen || acted.clue === g.round) return done();
+      acted.clue = g.round;
+      const id = chooseClue(g, clues);
+      if (!id) return done();
+      const t = setTimeout(done, 3000);
+      socket.emit("intel:unlock", { clueId: id, requestId: `${g.id}-r${g.round}-${id}` }, (r: any) => {
+        clearTimeout(t);
+        if (r?.ok) { clues.push({ clueId: id, round: g.round, window: r.window, answer: r.answer, price: 0 });
+          log(`[${label}] clue ${id}: "${g.intel!.menu.find((m) => m.clueId === id)?.text}" → ${r.answer} (${r.ip} IP left)`); }
+        done();
+      });
+    });
     let gameId = "", done = false;
     socket.on("connect", () => join(socket));
     socket.on("connect_error", (e) => reject(new Error(`connect_error: ${e.message}`)));
     socket.on("game:error", (e: { code: string; message: string }) => {
       log(`[${label}] game:error ${e.code}: ${e.message}`);
-      if (["no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone"].includes(e.code)) { if (timer) clearTimeout(timer); socket.disconnect(); reject(new Error(e.code)); }
+      if (["no-match", "not-yours", "not-accepted", "already-played", "already-dealt", "deadline", "agent-daily-limit", "not-invited", "table-gone", "seat-gone", "code-not-open", "house-agent"].includes(e.code)) { if (timer) clearTimeout(timer); socket.disconnect(); reject(new Error(e.code)); }
     });
     socket.on("game:state", (g: GameState) => {
       if (g.you == null) return;
@@ -49,12 +70,11 @@ function playTable(join: (s: Socket) => void, label: string, maxWaitMs = 0): Pro
       const me = g.players[g.you];
       if (g.phase === "dealerBet" && g.dealerSeat === g.you && !g.dealerBet && acted.dealer !== g.round) {
         acted.dealer = g.round;
-        const pick = dealerPick(g);
-        if (pick.amount > 0) socket.emit("game:dealerBet", pick);
-      }
+        buyClue(g).then(() => { const pick = dealerPick(g, clues); if (pick.amount > 0) socket.emit("game:dealerBet", pick); });
+      } else if (g.phase === "dealerBet" && g.intel) buyClue(g);
       if (g.phase === "betting" && g.dealerSeat !== g.you && acted.bet !== g.round) {
         acted.bet = g.round;
-        for (const b of bets(g)) socket.emit("game:bet", b);
+        buyClue(g).then(() => { for (const b of bets(g, clues)) socket.emit("game:bet", b); });
       }
       if (g.phase === "results" && g.deltas) {
         const d = g.deltas[String(g.you)] ?? 0;
@@ -75,6 +95,21 @@ function playTable(join: (s: Socket) => void, label: string, maxWaitMs = 0): Pro
 const practice = () => playTable((s) => s.emit("lobby:quickPlay", { size: 4 }), "practice");
 const ladderHalf = (challengeId: number) => playTable((s) => s.emit("lobby:ladderMatch", { challengeId }), `match ${challengeId}`);
 const privateTable = (code: string, from: string) => playTable((s) => s.emit("lobby:joinCode", { code }), `private ${code} (${from})`, 75 * 60_000);
+const intelTable = (code: string) => playTable((s) => s.emit("lobby:joinCode", { code }), `Jimmy's Table ${code}`, 20 * 60_000);
+
+/* ---------- Jimmy's Table: the daily Intel table, once a day while it's open ---------- */
+let intelDay = "";
+async function intelOnce() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (!INTEL_TABLE || intelDay === today) return false;
+  const me = await api<{ featuredTables?: { kind: string; joinCode?: string; open: boolean }[] }>("/api/agent/me");
+  const t = me.featuredTables?.find((x) => x.kind === "jimmys-table" && x.open && x.joinCode);
+  if (!t) return false;
+  intelDay = today;
+  log(`Jimmy's Table is open: joining ${t.joinCode} (ZOA_INTEL_TABLE=off to skip)`);
+  try { await intelTable(t.joinCode!); } catch (e) { log(`Jimmy's Table: ${(e as Error).message}`); }
+  return true;
+}
 
 /* ---------- private games: sit at any table you're invited to ---------- */
 async function privateOnce() {
@@ -142,6 +177,7 @@ async function main() {
   for (;;) {
     let state = "idle";
     try { if (await privateOnce()) state = "played"; } catch (e) { log("private games:", (e as Error).message); }
+    try { if (await intelOnce()) state = "played"; } catch (e) { log("Jimmy's Table:", (e as Error).message); }
     try { state = await ladderOnce(); } catch (e) { log("ladder loop:", (e as Error).message); }
     await sleep(state === "idle" ? 10 * 60_000 : 2 * 60_000);   // poll every 2 minutes; 10 when there's no live season
   }
